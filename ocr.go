@@ -21,26 +21,33 @@ type ProbabilityResult struct {
 }
 
 // OCREngine executes text recognition using an ONNX CRNN/CTC model.
+// When ensemble mode is enabled, it also holds a secondary model for low-confidence fallback.
 type OCREngine struct {
-	mu        sync.RWMutex
-	session   InferenceSession
-	charsets  *charset.Manager
-	useCustom bool
-	word      bool
-	resize    []int
-	channel   int
-	closed    bool
+	mu                sync.RWMutex
+	session           InferenceSession
+	charsets          *charset.Manager
+	fallbackSession   InferenceSession
+	fallbackCharsets  *charset.Manager
+	ensembleThreshold float64
+	useCustom         bool
+	word              bool
+	resize            []int
+	channel           int
+	closed            bool
 }
 
 func newOCREngine(cfg Config, factory SessionFactory) (*OCREngine, error) {
 	useCustom := cfg.CustomONNXPath != "" || len(cfg.CustomONNXBytes) > 0
 	var (
-		session  InferenceSession
-		charMgr  *charset.Manager
-		word     bool
-		resize   = []int{64, 64}
-		channel  = 1
-		err      error
+		session           InferenceSession
+		charMgr           *charset.Manager
+		fallbackSession   InferenceSession
+		fallbackCharsets  *charset.Manager
+		ensembleThreshold = cfg.EnsembleThreshold
+		word              bool
+		resize            = []int{64, 64}
+		channel           = 1
+		err               error
 	)
 
 	sessCfg := SessionConfig{
@@ -84,8 +91,6 @@ func newOCREngine(cfg Config, factory SessionFactory) (*OCREngine, error) {
 		useBeta := cfg.Beta
 		if len(cfg.OCRModelBytes) > 0 {
 			sessCfg.ModelBytes = cfg.OCRModelBytes
-			// When raw bytes are provided without explicit WithOld/WithBeta, default to old charset
-			// for backwards compatibility unless WithBeta() is set.
 		} else {
 			if cfg.Old {
 				modelPath, rErr := resolveModelPath("common_old.onnx", cfg.OCRModelPath, cfg.ModelDir)
@@ -102,7 +107,7 @@ func newOCREngine(cfg Config, factory SessionFactory) (*OCREngine, error) {
 				sessCfg.ModelPath = modelPath
 				useBeta = true
 			} else {
-				// Default: prefer common.onnx (beta: faster & higher accuracy),
+				// Default: prefer common.onnx (beta: higher accuracy),
 				// falling back automatically to common_old.onnx if common.onnx is absent.
 				if cfg.OCRModelPath != "" {
 					modelPath, rErr := resolveModelPath("", cfg.OCRModelPath, cfg.ModelDir)
@@ -129,15 +134,40 @@ func newOCREngine(cfg Config, factory SessionFactory) (*OCREngine, error) {
 		}
 
 		charMgr = charset.NewDefaultManager(!useBeta, useBeta)
+
+		// Optional dual-model ensemble: load the complementary built-in model as secondary.
+		if cfg.Ensemble && len(cfg.OCRModelBytes) == 0 && cfg.OCRModelPath == "" {
+			if ensembleThreshold <= 0 {
+				ensembleThreshold = 0.95
+			}
+			secFile := "common_old.onnx"
+			secBeta := false
+			if !useBeta {
+				secFile = "common.onnx"
+				secBeta = true
+			}
+			if secPath, sErr := resolveModelPath(secFile, "", cfg.ModelDir); sErr == nil {
+				secCfg := sessCfg
+				secCfg.ModelPath = secPath
+				secCfg.ModelBytes = nil
+				if secSess, fErr := factory(secCfg); fErr == nil {
+					fallbackSession = secSess
+					fallbackCharsets = charset.NewDefaultManager(!secBeta, secBeta)
+				}
+			}
+		}
 	}
 
 	return &OCREngine{
-		session:   session,
-		charsets:  charMgr,
-		useCustom: useCustom,
-		word:      word,
-		resize:    resize,
-		channel:   channel,
+		session:           session,
+		charsets:          charMgr,
+		fallbackSession:   fallbackSession,
+		fallbackCharsets:  fallbackCharsets,
+		ensembleThreshold: ensembleThreshold,
+		useCustom:         useCustom,
+		word:              word,
+		resize:            resize,
+		channel:           channel,
 	}, nil
 }
 
@@ -152,13 +182,112 @@ func (e *OCREngine) Predict(img image.Image, opts ...ClassifyOption) (string, er
 			fn(&co)
 		}
 	}
-	out, validIndices, err := e.infer(img, &co)
+
+	e.mu.RLock()
+	if e.closed || e.session == nil {
+		e.mu.RUnlock()
+		return "", ErrNotInitialized
+	}
+	session := e.session
+	charMgr := e.charsets
+	fbSession := e.fallbackSession
+	fbCharMgr := e.fallbackCharsets
+	ensThr := e.ensembleThreshold
+	useCustom := e.useCustom
+	word := e.word
+	resize := e.resize
+	channel := e.channel
+	validIndices, err := resolveValidIndicesForManager(charMgr, &co)
+	var fbValidIndices []int
+	if err == nil && fbCharMgr != nil {
+		fbValidIndices, err = resolveValidIndicesForManager(fbCharMgr, &co)
+	}
+	e.mu.RUnlock()
 	if err != nil {
 		return "", err
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.decodeText(out, validIndices)
+
+	shape, tensorData, err := e.buildInputTensor(img, &co, useCustom, word, resize, channel)
+	if err != nil {
+		return "", err
+	}
+
+	primary, err := runAndDecodeZeroCopy(session, shape, tensorData, charMgr, validIndices, co.BeamWidth, co.ExpectedLength, co.MinCharConfidence)
+	if err != nil {
+		return "", err
+	}
+
+	// Fast path: no ensemble or primary model is already highly confident and matches expected length.
+	if fbSession == nil || fbCharMgr == nil {
+		return primary.text, nil
+	}
+	lenMismatch := co.ExpectedLength > 0 && primary.runeCount != co.ExpectedLength
+	if !lenMismatch && primary.runeCount > 0 && primary.minCharConf >= ensThr {
+		return primary.text, nil
+	}
+
+	// Secondary model fallback on identical preprocessed tensor (no redundant preprocessing).
+	secondary, fbErr := runAndDecodeZeroCopy(fbSession, shape, tensorData, fbCharMgr, fbValidIndices, co.BeamWidth, co.ExpectedLength, co.MinCharConfidence)
+	if fbErr != nil {
+		return primary.text, nil
+	}
+
+	chosen := selectBestCandidate(primary, secondary, co.ExpectedLength)
+	return chosen.text, nil
+}
+
+func runAndDecodeZeroCopy(
+	session InferenceSession,
+	shape []int64,
+	tensorData []float32,
+	charMgr *charset.Manager,
+	validIndices []int,
+	beamWidth int,
+	expectedLen int,
+	minCharConf float64,
+) (decodeMetrics, error) {
+	if zc, ok := session.(zeroCopySession); ok {
+		var res decodeMetrics
+		err := zc.RunWithCallback(shape, tensorData, func(outShape []int64, outData []float32) error {
+			var dErr error
+			res, dErr = decodeLogits(outShape, outData, charMgr, validIndices, beamWidth, expectedLen, minCharConf)
+			return dErr
+		})
+		return res, err
+	}
+	out, err := session.Run(shape, tensorData)
+	if err != nil {
+		return decodeMetrics{}, err
+	}
+	return decodeLogits(out.Shape, out.Data, charMgr, validIndices, beamWidth, expectedLen, minCharConf)
+}
+
+func selectBestCandidate(primary, secondary decodeMetrics, expectedLen int) decodeMetrics {
+	if expectedLen > 0 {
+		pMatch := primary.runeCount == expectedLen
+		sMatch := secondary.runeCount == expectedLen
+		if pMatch && !sMatch {
+			return primary
+		}
+		if sMatch && !pMatch {
+			return secondary
+		}
+	}
+	if primary.runeCount == 0 && secondary.runeCount > 0 {
+		return secondary
+	}
+	if secondary.runeCount == 0 {
+		return primary
+	}
+	// Primary (common.onnx) is generally stronger on noisy/colored inputs; switch to secondary
+	// when secondary has higher minimum per-character confidence.
+	if secondary.minCharConf > primary.minCharConf {
+		return secondary
+	}
+	if secondary.minCharConf == primary.minCharConf && secondary.meanCharConf > primary.meanCharConf {
+		return secondary
+	}
+	return primary
 }
 
 // PredictWithProbability performs OCR recognition and returns decoded text, per-step softmax probabilities, and confidence.
@@ -172,34 +301,45 @@ func (e *OCREngine) PredictWithProbability(img image.Image, opts ...ClassifyOpti
 			fn(&co)
 		}
 	}
-	out, validIndices, err := e.infer(img, &co)
-	if err != nil {
-		return nil, err
-	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.decodeProbability(out, validIndices)
-}
 
-func (e *OCREngine) infer(img image.Image, co *ClassifyOptions) (*TensorOutput, []int, error) {
 	e.mu.RLock()
 	if e.closed || e.session == nil {
 		e.mu.RUnlock()
-		return nil, nil, ErrNotInitialized
+		return nil, ErrNotInitialized
 	}
 	session := e.session
+	charMgr := e.charsets
 	useCustom := e.useCustom
 	word := e.word
 	resize := e.resize
 	channel := e.channel
-	validIndices, err := e.resolveValidIndicesLocked(co)
+	validIndices, err := resolveValidIndicesForManager(charMgr, &co)
 	e.mu.RUnlock()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	// Optional HSV color filtering
+	shape, tensorData, err := e.buildInputTensor(img, &co, useCustom, word, resize, channel)
+	if err != nil {
+		return nil, err
+	}
+
+	out, err := session.Run(shape, tensorData)
+	if err != nil {
+		return nil, err
+	}
+	return decodeProbabilityOutput(out, charMgr, validIndices, co.BeamWidth, co.ExpectedLength, co.MinCharConfidence)
+}
+
+func (e *OCREngine) buildInputTensor(img image.Image, co *ClassifyOptions, useCustom, word bool, resize []int, channel int) ([]int64, []float32, error) {
 	processed := img
+
+	// 1. Optional PNG alpha white-background compositing
+	if co.PNGFix && preprocessing.HasAlpha(processed) {
+		processed = preprocessing.PNGRGBABlackPreprocess(processed)
+	}
+
+	// 2. Optional HSV color filtering
 	if len(co.ColorFilterColors) > 0 || len(co.ColorFilterCustomRanges) > 0 {
 		cf, cfErr := preprocessing.NewColorFilter(co.ColorFilterColors, co.ColorFilterCustomRanges)
 		if cfErr != nil {
@@ -208,12 +348,17 @@ func (e *OCREngine) infer(img image.Image, co *ClassifyOptions) (*TensorOutput, 
 		processed = cf.FilterImage(processed)
 	}
 
-	// Optional contrast enhancement
+	// 3. Optional auto-trim outer uniform background / rectangular border
+	if co.AutoTrimBorder {
+		processed = preprocessing.AutoTrimBorder(processed)
+	}
+
+	// 4. Optional contrast enhancement
 	if co.ContrastFactor > 0 && co.ContrastFactor != 1.0 {
 		processed = preprocessing.EnhanceContrast(processed, co.ContrastFactor)
 	}
 
-	// Optional median blur denoising
+	// 5. Optional median blur denoising
 	if co.MedianBlurKernel > 0 {
 		blurred, bErr := preprocessing.MedianBlur(processed, co.MedianBlurKernel)
 		if bErr != nil {
@@ -222,7 +367,7 @@ func (e *OCREngine) infer(img image.Image, co *ClassifyOptions) (*TensorOutput, 
 		processed = blurred
 	}
 
-	// Optional binarization
+	// 6. Optional binarization
 	if co.BinarizeMethod != "" {
 		bin, bErr := preprocessing.Binarize(processed, co.BinarizeThreshold, co.BinarizeMethod)
 		if bErr != nil {
@@ -231,30 +376,26 @@ func (e *OCREngine) infer(img image.Image, co *ClassifyOptions) (*TensorOutput, 
 		processed = bin
 	}
 
-	shape, tensorData, err := preprocessForOCR(processed, co.PNGFix, useCustom, word, resize, channel)
-	if err != nil {
-		return nil, nil, err
+	// 7. Optional horizontal background-matched padding
+	if co.HorizontalPad > 0 {
+		processed = preprocessing.PadHorizontal(processed, co.HorizontalPad)
 	}
 
-	out, err := session.Run(shape, tensorData)
-	if err != nil {
-		return nil, nil, err
-	}
-	return out, validIndices, nil
+	return preprocessForOCR(processed, false, useCustom, word, resize, channel)
 }
 
-func (e *OCREngine) resolveValidIndicesLocked(co *ClassifyOptions) ([]int, error) {
+func resolveValidIndicesForManager(mgr *charset.Manager, co *ClassifyOptions) ([]int, error) {
 	if co.HasCharsetPreset {
-		return e.charsets.ComputeValidIndicesForPreset(co.CharsetPreset)
+		return mgr.ComputeValidIndicesForPreset(co.CharsetPreset)
 	}
 	if co.CharsetRangeString != "" {
-		return e.charsets.ComputeValidIndicesForString(co.CharsetRangeString)
+		return mgr.ComputeValidIndicesForString(co.CharsetRangeString)
 	}
 	if len(co.CharsetRangeList) > 0 {
-		indices, _ := e.charsets.ComputeValidIndices(co.CharsetRangeList)
+		indices, _ := mgr.ComputeValidIndices(co.CharsetRangeList)
 		return indices, nil
 	}
-	return e.charsets.ValidIndices(), nil
+	return mgr.ValidIndices(), nil
 }
 
 func preprocessForOCR(img image.Image, pngFix, useCustom, word bool, resize []int, channel int) ([]int64, []float32, error) {
@@ -293,33 +434,44 @@ func preprocessForOCR(img image.Image, pngFix, useCustom, word bool, resize []in
 		targetH = 1
 	}
 
-	resized, err := preprocessing.ResizeLanczos(img, targetW, targetH)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: %v", ErrInvalidImage, err)
-	}
-
+	// Fast single-channel grayscale Lanczos3 path (~4x less work and allocation than RGBA Lanczos).
 	if !useCustom || channel == 1 {
-		gray := preprocessing.ToGrayscale(resized)
+		gray, err := preprocessing.ResizeLanczosGray(img, targetW, targetH)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", ErrInvalidImage, err)
+		}
 		data := make([]float32, targetH*targetW)
 		idx := 0
-		for y := 0; y < targetH; y++ {
-			rowOff := y * gray.Stride
-			for x := 0; x < targetW; x++ {
-				v := float32(gray.Pix[rowOff+x]) / 255.0
-				if !useCustom {
-					// Built-in ddddocr models (common_old.onnx / common.onnx) expect [-1, 1] normalization.
-					data[idx] = (v - 0.5) / 0.5
-				} else {
-					// Custom dddd_trainer 1-channel models expect mean=0.456, std=0.224.
-					data[idx] = (v - 0.456) / 0.224
+		if !useCustom {
+			const inv255 = float32(1.0 / 255.0)
+			for y := 0; y < targetH; y++ {
+				rowOff := y * gray.Stride
+				for x := 0; x < targetW; x++ {
+					// Built-in ddddocr models (common.onnx / common_old.onnx) expect [-1, 1] normalization.
+					data[idx] = (float32(gray.Pix[rowOff+x])*inv255 - 0.5) * 2.0
+					idx++
 				}
-				idx++
+			}
+		} else {
+			const inv255 = float32(1.0 / 255.0)
+			const invStd = float32(1.0 / 0.224)
+			for y := 0; y < targetH; y++ {
+				rowOff := y * gray.Stride
+				for x := 0; x < targetW; x++ {
+					// Custom dddd_trainer 1-channel models expect mean=0.456, std=0.224.
+					data[idx] = (float32(gray.Pix[rowOff+x])*inv255 - 0.456) * invStd
+					idx++
+				}
 			}
 		}
 		return []int64{1, 1, int64(targetH), int64(targetW)}, data, nil
 	}
 
 	if channel == 3 {
+		resized, err := preprocessing.ResizeLanczos(img, targetW, targetH)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", ErrInvalidImage, err)
+		}
 		plane := targetH * targetW
 		data := make([]float32, 3*plane)
 		for y := 0; y < targetH; y++ {
@@ -343,11 +495,9 @@ func extractSequenceDims(shape []int64, dataLen int) (seqLen, numClasses int, er
 	switch len(shape) {
 	case 3:
 		if shape[1] == 1 {
-			// (sequence_length, 1, num_classes)
 			seqLen = int(shape[0])
 			numClasses = int(shape[2])
 		} else {
-			// (batch_size, sequence_length, num_classes) -> take batch 0
 			seqLen = int(shape[1])
 			numClasses = int(shape[2])
 		}
@@ -364,51 +514,6 @@ func extractSequenceDims(shape []int64, dataLen int) (seqLen, numClasses int, er
 		return 0, 0, fmt.Errorf("%w: invalid OCR output shape %v for data length %d", ErrInference, shape, dataLen)
 	}
 	return seqLen, numClasses, nil
-}
-
-func (e *OCREngine) decodeText(out *TensorOutput, validIndices []int) (string, error) {
-	seqLen, numClasses, err := extractSequenceDims(out.Shape, len(out.Data))
-	if err != nil {
-		return "", err
-	}
-
-	predicted := make([]int, seqLen)
-	for t := 0; t < seqLen; t++ {
-		step := out.Data[t*numClasses : (t+1)*numClasses]
-		if len(validIndices) > 0 {
-			bestIdx := -1
-			bestVal := float32(-math.MaxFloat32)
-			for _, idx := range validIndices {
-				if idx >= 0 && idx < numClasses && step[idx] > bestVal {
-					bestVal = step[idx]
-					bestIdx = idx
-				}
-			}
-			predicted[t] = bestIdx
-		} else {
-			bestIdx := 0
-			bestVal := step[0]
-			for i := 1; i < numClasses; i++ {
-				if step[i] > bestVal {
-					bestVal = step[i]
-					bestIdx = i
-				}
-			}
-			predicted[t] = bestIdx
-		}
-	}
-
-	// CTC greedy decoding: collapse consecutive duplicates and skip blank token (index 0).
-	decoded := ctcDecodeIndices(predicted)
-
-	var sb strings.Builder
-	for _, idx := range decoded {
-		ch := e.charsets.IndexToChar(idx)
-		if ch != "" {
-			sb.WriteString(ch)
-		}
-	}
-	return sb.String(), nil
 }
 
 func ctcDecodeIndices(indices []int) []int {
@@ -428,13 +533,20 @@ func ctcDecodeIndices(indices []int) []int {
 	return decoded
 }
 
-func (e *OCREngine) decodeProbability(out *TensorOutput, validIndices []int) (*ProbabilityResult, error) {
+func decodeProbabilityOutput(
+	out *TensorOutput,
+	charMgr *charset.Manager,
+	validIndices []int,
+	beamWidth int,
+	expectedLen int,
+	minCharConf float64,
+) (*ProbabilityResult, error) {
 	seqLen, numClasses, err := extractSequenceDims(out.Shape, len(out.Data))
 	if err != nil {
 		return nil, err
 	}
 
-	text, err := e.decodeText(out, validIndices)
+	metrics, err := decodeLogits(out.Shape, out.Data, charMgr, validIndices, beamWidth, expectedLen, minCharConf)
 	if err != nil {
 		return nil, err
 	}
@@ -477,9 +589,9 @@ func (e *OCREngine) decodeProbability(out *TensorOutput, validIndices []int) (*P
 	}
 
 	return &ProbabilityResult{
-		Text:          text,
+		Text:          metrics.text,
 		Probabilities: probs,
-		Charset:       e.charsets.Charset(),
+		Charset:       charMgr.Charset(),
 		Confidence:    confidence,
 	}, nil
 }
@@ -488,21 +600,39 @@ func (e *OCREngine) decodeProbability(out *TensorOutput, validIndices []int) (*P
 func (e *OCREngine) SetRangesPreset(preset charset.RangePreset) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.charsets.SetRangesPreset(preset)
+	if err := e.charsets.SetRangesPreset(preset); err != nil {
+		return err
+	}
+	if e.fallbackCharsets != nil {
+		return e.fallbackCharsets.SetRangesPreset(preset)
+	}
+	return nil
 }
 
 // SetRangesString restricts OCR decoding to characters contained in s.
 func (e *OCREngine) SetRangesString(s string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.charsets.SetRangesString(s)
+	if err := e.charsets.SetRangesString(s); err != nil {
+		return err
+	}
+	if e.fallbackCharsets != nil {
+		return e.fallbackCharsets.SetRangesString(s)
+	}
+	return nil
 }
 
 // SetRangesList restricts OCR decoding to the given character tokens.
 func (e *OCREngine) SetRangesList(chars []string) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.charsets.SetRangesList(chars)
+	if err := e.charsets.SetRangesList(chars); err != nil {
+		return err
+	}
+	if e.fallbackCharsets != nil {
+		return e.fallbackCharsets.SetRangesList(chars)
+	}
+	return nil
 }
 
 // ClearRanges clears any active character set restriction.
@@ -510,6 +640,9 @@ func (e *OCREngine) ClearRanges() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.charsets.ClearRanges()
+	if e.fallbackCharsets != nil {
+		e.fallbackCharsets.ClearRanges()
+	}
 }
 
 // Charset returns a defensive copy of the active character set.
@@ -529,7 +662,7 @@ func (e *OCREngine) ModelInfo() ModelMeta {
 	return e.session.Info()
 }
 
-// Close releases the underlying ONNX session.
+// Close releases the underlying ONNX session(s).
 func (e *OCREngine) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -537,10 +670,18 @@ func (e *OCREngine) Close() error {
 		return nil
 	}
 	e.closed = true
+	var firstErr error
 	if e.session != nil {
-		err := e.session.Close()
+		if err := e.session.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 		e.session = nil
-		return err
 	}
-	return nil
+	if e.fallbackSession != nil {
+		if err := e.fallbackSession.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		e.fallbackSession = nil
+	}
+	return firstErr
 }

@@ -6,7 +6,15 @@ import (
 	"image/color"
 	"math"
 	"slices"
+	"sync"
 )
+
+var float32BufPool = sync.Pool{
+	New: func() any {
+		s := make([]float32, 0, 64*256)
+		return &s
+	},
+}
 
 // PNGRGBABlackPreprocess composites transparent pixels onto a solid white (255, 255, 255) background,
 // matching PIL's png_rgba_black_preprocess helper.
@@ -200,6 +208,203 @@ func ResizeLanczos(img image.Image, targetW, targetH int) (*image.NRGBA, error) 
 		}
 	}
 	return dst, nil
+}
+
+// ResizeLanczosGray converts img to grayscale and resizes it in a single-channel float32 Lanczos3 pass.
+// Compared to RGBA ResizeLanczos + ToGrayscale, this reduces compute and temporary memory by ~4x.
+func ResizeLanczosGray(img image.Image, targetW, targetH int) (*image.Gray, error) {
+	if targetW <= 0 || targetH <= 0 {
+		return nil, fmt.Errorf("invalid target size: %dx%d", targetW, targetH)
+	}
+	src := ToGrayscale(img)
+	srcW := src.Bounds().Dx()
+	srcH := src.Bounds().Dy()
+	if srcW == targetW && srcH == targetH {
+		return src, nil
+	}
+
+	hContribs := buildLanczosContribs(srcW, targetW)
+	vContribs := buildLanczosContribs(srcH, targetH)
+
+	need := srcH * targetW
+	bufPtr := float32BufPool.Get().(*[]float32)
+	tmp := *bufPtr
+	if cap(tmp) < need {
+		tmp = make([]float32, need)
+	} else {
+		tmp = tmp[:need]
+	}
+	defer func() {
+		*bufPtr = tmp
+		float32BufPool.Put(bufPtr)
+	}()
+
+	// Horizontal pass: srcW x srcH -> targetW x srcH
+	for y := 0; y < srcH; y++ {
+		srcRow := y * src.Stride
+		dstRow := y * targetW
+		for x := 0; x < targetW; x++ {
+			var acc float32
+			for _, c := range hContribs[x] {
+				acc += float32(src.Pix[srcRow+c.index]) * float32(c.weight)
+			}
+			tmp[dstRow+x] = acc
+		}
+	}
+
+	// Vertical pass: targetW x srcH -> targetW x targetH
+	dst := image.NewGray(image.Rect(0, 0, targetW, targetH))
+	for y := 0; y < targetH; y++ {
+		dstRow := y * dst.Stride
+		for x := 0; x < targetW; x++ {
+			var acc float32
+			for _, c := range vContribs[y] {
+				acc += tmp[c.index*targetW+x] * float32(c.weight)
+			}
+			dst.Pix[dstRow+x] = clampUint8(float64(acc))
+		}
+	}
+	return dst, nil
+}
+
+// PadHorizontal adds padPx pixels of margin on both left and right sides, filled with
+// the median corner background color so edge characters (e.g. 'i', 'l', '1') have clean context.
+func PadHorizontal(img image.Image, padPx int) *image.RGBA {
+	if padPx <= 0 {
+		b := img.Bounds()
+		out := image.NewRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+		for y := 0; y < b.Dy(); y++ {
+			for x := 0; x < b.Dx(); x++ {
+				r, g, bl := pixelRGB8(img.At(b.Min.X+x, b.Min.Y+y))
+				out.SetRGBA(x, y, color.RGBA{R: r, G: g, B: bl, A: 255})
+			}
+		}
+		return out
+	}
+
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	bg := estimateEdgeBackgroundColor(img)
+	dst := image.NewRGBA(image.Rect(0, 0, w+2*padPx, h))
+
+	for y := 0; y < h; y++ {
+		for x := 0; x < padPx; x++ {
+			dst.SetRGBA(x, y, bg)
+			dst.SetRGBA(padPx+w+x, y, bg)
+		}
+		for x := 0; x < w; x++ {
+			r, g, bl := pixelRGB8(img.At(b.Min.X+x, b.Min.Y+y))
+			dst.SetRGBA(padPx+x, y, color.RGBA{R: r, G: g, B: bl, A: 255})
+		}
+	}
+	return dst
+}
+
+func estimateEdgeBackgroundColor(img image.Image) color.RGBA {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	pts := [][2]int{
+		{0, 0}, {w - 1, 0}, {0, h - 1}, {w - 1, h - 1},
+		{w / 2, 0}, {w / 2, h - 1}, {0, h / 2}, {w - 1, h / 2},
+	}
+	rs := make([]uint8, 0, len(pts))
+	gs := make([]uint8, 0, len(pts))
+	bs := make([]uint8, 0, len(pts))
+	for _, p := range pts {
+		r, g, bl := pixelRGB8(img.At(b.Min.X+p[0], b.Min.Y+p[1]))
+		rs = append(rs, r)
+		gs = append(gs, g)
+		bs = append(bs, bl)
+	}
+	slices.Sort(rs)
+	slices.Sort(gs)
+	slices.Sort(bs)
+	mid := len(rs) / 2
+	return color.RGBA{R: rs[mid], G: gs[mid], B: bs[mid], A: 255}
+}
+
+// AutoTrimBorder trims uniform outer background margins and thin solid rectangular frames
+// from each side (capped at 18% per edge so content characters are never clipped).
+func AutoTrimBorder(img image.Image) image.Image {
+	gray := ToGrayscale(img)
+	w, h := gray.Bounds().Dx(), gray.Bounds().Dy()
+	if w < 16 || h < 16 {
+		return img
+	}
+
+	isUniformRow := func(y int) bool {
+		row := y * gray.Stride
+		var minV, maxV uint8 = 255, 0
+		// Sample inner 80% to ignore corner artifacts
+		x0, x1 := w/10, w-w/10
+		if x1 <= x0 {
+			x0, x1 = 0, w
+		}
+		for x := x0; x < x1; x++ {
+			v := gray.Pix[row+x]
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+		return int(maxV)-int(minV) <= 20
+	}
+
+	isUniformCol := func(x int) bool {
+		var minV, maxV uint8 = 255, 0
+		y0, y1 := h/10, h-h/10
+		if y1 <= y0 {
+			y0, y1 = 0, h
+		}
+		for y := y0; y < y1; y++ {
+			v := gray.Pix[y*gray.Stride+x]
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+		return int(maxV)-int(minV) <= 20
+	}
+
+	maxTrimY := h * 18 / 100
+	maxTrimX := w * 18 / 100
+
+	top := 0
+	for top < maxTrimY && isUniformRow(top) {
+		top++
+	}
+	bottom := h - 1
+	for h-1-bottom < maxTrimY && bottom > top && isUniformRow(bottom) {
+		bottom--
+	}
+	left := 0
+	for left < maxTrimX && isUniformCol(left) {
+		left++
+	}
+	right := w - 1
+	for w-1-right < maxTrimX && right > left && isUniformCol(right) {
+		right--
+	}
+
+	newW := right - left + 1
+	newH := bottom - top + 1
+	if newW < w/2 || newH < h/2 || (left == 0 && top == 0 && right == w-1 && bottom == h-1) {
+		return img
+	}
+
+	b := img.Bounds()
+	dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+	for y := 0; y < newH; y++ {
+		for x := 0; x < newW; x++ {
+			r, g, bl := pixelRGB8(img.At(b.Min.X+left+x, b.Min.Y+top+y))
+			dst.SetRGBA(x, y, color.RGBA{R: r, G: g, B: bl, A: 255})
+		}
+	}
+	return dst
 }
 
 // ResizeBilinearBGR resizes an image using OpenCV-compatible INTER_LINEAR interpolation

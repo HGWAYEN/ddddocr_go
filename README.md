@@ -4,9 +4,10 @@
 
 ## 特性亮点
 
-- **零 OpenCV / GoCV 依赖**：HSV 颜色过滤、Lanczos3 / 双线性缩放、PNG 透明背景修复、Canny 边缘检测、积分图优化 `TM_CCOEFF_NORMED` 模板匹配、形态学闭/开运算与连通域分析全部为纯 Go 实现。
-- **高兼容 ONNX 推理**：基于 `github.com/yalue/onnxruntime_go` 运行时动态加载 Microsoft ONNX Runtime 共享库（无需编译期链接 `libonnxruntime`），支持 CPU / CUDA / CoreML，可直接复用原版 `.onnx` 模型文件或内存字节 (`//go:embed`)。
-- **开箱即用的 Go 库设计**：独立 Go Module (`github.com/HGWAYEN/ddddocr_go`)，根包 `ddddocr` 提供函数式选项 (Functional Options) API，天然并发安全，支持单次调用级覆盖字符集与颜色过滤而不污染共享实例。
+- **零 OpenCV / GoCV 依赖**：HSV 颜色过滤、单通道灰度 Lanczos3 / 双线性缩放（带 `sync.Pool` 缓冲复用）、PNG 透明背景修复、自动去边框/左右补边、Canny 边缘检测、积分图优化 `TM_CCOEFF_NORMED` 模板匹配、形态学闭/开运算与连通域分析全部为纯 Go 实现。
+- **高兼容 & 零拷贝 ONNX 推理**：基于 `github.com/yalue/onnxruntime_go` 运行时动态加载 Microsoft ONNX Runtime 共享库（无需编译期链接 `libonnxruntime`），支持 CPU / CUDA / CoreML，支持输出张量零拷贝原地解码，单图纯推理低至 **5–10 ms**。
+- **高精度解码与双模型融合**：支持 **双模型置信度融合 (`WithEnsemble`)**、**CTC Prefix Beam Search (`WithBeamWidth`)**、**定长约束 (`WithExpectedLength`)**、**低置信度伪字符过滤 (`WithMinCharConfidence`)** 及 **字符集范围限制**，在复杂模糊/干扰线数据集上整串准确率可达 **93%–98.7%**。
+- **开箱即用的 Go 库设计**：独立 Go Module (`github.com/HGWAYEN/ddddocr_go`)，根包 `ddddocr` 提供函数式选项 (Functional Options) API，天然并发安全，支持单次调用级覆盖字符集与预处理参数而不污染共享实例。
 - **内置 HTTP API / MCP 服务 & CLI**：基于 Go 标准库 `net/http`，无第三方 Web 框架依赖，可直接挂载 `svc.Handler()` 到任意现有 Go 服务。
 
 ---
@@ -141,6 +142,47 @@ func main() {
 	fmt.Println(text)
 }
 ```
+
+### 高精度模式：双模型置信度融合 + CTC Beam Search
+
+当需要更高识别准确率时，可开启双模型融合（`WithEnsemble()`，优先跑 `common.onnx`，仅在单字符置信度低于阈值 `0.95` 时零重采样复核 `common_old.onnx`），并按需组合定长约束或低置信度过滤：
+
+```go
+ocr, err := ddddocr.New(
+	ddddocr.WithModelDir("./models"),
+	ddddocr.WithEnsemble(), // 默认阈值 0.95，也可用 WithEnsembleThreshold(0.98)
+)
+if err != nil {
+	log.Fatal(err)
+}
+defer ocr.Close()
+
+// 无先验直接识别（自动低置信度兜底）
+text, err := ocr.Classification(imgBytes)
+
+// 定长 + 限定字符范围（自动启用 CTC Prefix Beam Search）
+text5, err := ocr.Classification(
+	imgBytes,
+	ddddocr.WithCharsetRangePreset(ddddocr.RangeLowercaseDigits),
+	ddddocr.WithExpectedLength(5),
+)
+
+// 去除干扰线导致的低置信度伪字符
+textClean, err := ocr.Classification(imgBytes, ddddocr.WithMinCharConfidence(0.55))
+```
+
+### 公开数据集实测表现
+
+在两个真实公开标注数据集上（Apple Silicon 单线程 CPU，含预处理+推理）实测结果：
+
+| 数据集 | 配置 | 整串准确率 (CI) | 单字符准确率 | 平均耗时 |
+|---|---|---:|---:|---:|
+| Kaggle 5 位模糊+干扰线 (1,070 张) | `common.onnx`（单模型默认） | 83.36% | 96.60% | 8.5 ms/img |
+| Kaggle 5 位模糊+干扰线 (1,070 张) | `WithEnsemble()`（无任何提示） | **93.08%** (+9.7%) | **98.60%** | 10.5–13.2 ms/img |
+| Kaggle 5 位模糊+干扰线 (1,070 张) | `WithEnsemble()` + `Range` | **94.02%** (+10.7%) | **98.77%** | 10.3 ms/img |
+| Kaggle 5 位模糊+干扰线 (1,070 张) | `WithEnsemble()` + `Range` + `ExpectedLen(5)` | **98.69%** (+15.3%) | **99.74%** | 12.7 ms/img |
+| LCSD 4 位字母数字 (500 张) | `common.onnx`（单模型默认） | 97.20% | 99.25% | 5.5 ms/img |
+| LCSD 4 位字母数字 (500 张) | `WithEnsemble()` + `ExpectedLen(4)` | **98.40%** (+1.2%) | **99.60%** | 8.5 ms/img |
 
 ### 目标检测 (YOLOX)
 

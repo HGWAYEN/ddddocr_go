@@ -77,6 +77,13 @@ func (s *Service) Initialize(req InitializeRequest) (map[string]any, error) {
 		if req.Beta {
 			opts = append(opts, ddddocr.WithBeta())
 		}
+		if req.Ensemble {
+			if req.EnsembleThreshold > 0 {
+				opts = append(opts, ddddocr.WithEnsembleThreshold(req.EnsembleThreshold))
+			} else {
+				opts = append(opts, ddddocr.WithEnsemble())
+			}
+		}
 		if req.ImportONNXPath != "" {
 			opts = append(opts, ddddocr.WithCustomModel(req.ImportONNXPath, req.CharsetsPath))
 		}
@@ -369,6 +376,21 @@ func (s *Service) runOCR(req OCRRequest) (*OCRResponse, error) {
 	var opts []ddddocr.ClassifyOption
 	if req.PNGFix {
 		opts = append(opts, ddddocr.WithPNGFix(true))
+	}
+	if req.AutoTrimBorder {
+		opts = append(opts, ddddocr.WithAutoTrimBorder(true))
+	}
+	if req.HorizontalPad > 0 {
+		opts = append(opts, ddddocr.WithHorizontalPad(req.HorizontalPad))
+	}
+	if req.BeamWidth > 1 {
+		opts = append(opts, ddddocr.WithBeamWidth(req.BeamWidth))
+	}
+	if req.ExpectedLength > 0 {
+		opts = append(opts, ddddocr.WithExpectedLength(req.ExpectedLength))
+	}
+	if req.MinCharConfidence > 0 {
+		opts = append(opts, ddddocr.WithMinCharConfidence(req.MinCharConfidence))
 	}
 	if len(req.ColorFilterColors) > 0 {
 		opts = append(opts, ddddocr.WithColorFilter(req.ColorFilterColors...))

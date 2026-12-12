@@ -133,6 +133,70 @@ func TestOCREngineMockAndConstrainedRange(t *testing.T) {
 	}
 }
 
+func TestCTCBeamSearchExpectedLenAndMinConf(t *testing.T) {
+	mgr := charset.NewDefaultManager(false, false)
+	idxA := mgr.CharToIndex("a")
+	idxB := mgr.CharToIndex("b")
+	idxX := mgr.CharToIndex("x")
+	numClasses := mgr.Size()
+
+	// 4 timesteps:
+	// t=0: weak phantom 'x' (logit 0.2) vs blank (logit 0.0)
+	// t=1: strong 'a' (logit 8.0)
+	// t=2: blank (logit 8.0)
+	// t=3: strong 'b' (logit 8.0)
+	seqLen := 4
+	data := make([]float32, seqLen*numClasses)
+	for i := range data {
+		data[i] = -20.0
+	}
+	data[0*numClasses+0] = 0.0
+	data[0*numClasses+idxX] = 0.2
+	data[1*numClasses+idxA] = 8.0
+	data[2*numClasses+0] = 8.0
+	data[3*numClasses+idxB] = 8.0
+	shape := []int64{int64(seqLen), 1, int64(numClasses)}
+
+	// Greedy unrestricted emits "xab"
+	mGreedy, err := decodeLogits(shape, data, mgr, nil, 0, 0, 0)
+	if err != nil {
+		t.Fatalf("greedy decode failed: %v", err)
+	}
+	if mGreedy.text != "xab" {
+		t.Fatalf("greedy got %q, want %q", mGreedy.text, "xab")
+	}
+
+	// MinCharConfidence(0.65) drops weak phantom 'x' (~0.55) -> "ab"
+	mMinConf, err := decodeLogits(shape, data, mgr, nil, 0, 0, 0.65)
+	if err != nil {
+		t.Fatalf("minConf decode failed: %v", err)
+	}
+	if mMinConf.text != "ab" {
+		t.Fatalf("minConf got %q, want %q", mMinConf.text, "ab")
+	}
+
+	// ExpectedLength(2) via CTC Prefix Beam Search selects "ab"
+	mLen, err := decodeLogits(shape, data, mgr, nil, 5, 2, 0)
+	if err != nil {
+		t.Fatalf("beam expectedLen decode failed: %v", err)
+	}
+	if mLen.text != "ab" {
+		t.Fatalf("beam expectedLen got %q, want %q", mLen.text, "ab")
+	}
+}
+
+func TestEnsembleSelectBestCandidate(t *testing.T) {
+	low := decodeMetrics{text: "dugzb", runeCount: 5, minCharConf: 0.52, meanCharConf: 0.88}
+	high := decodeMetrics{text: "ugzb", runeCount: 4, minCharConf: 0.98, meanCharConf: 0.99}
+
+	if got := selectBestCandidate(low, high, 0); got.text != "ugzb" {
+		t.Fatalf("expected higher minCharConf winner 'ugzb', got %q", got.text)
+	}
+	if got := selectBestCandidate(high, low, 4); got.text != "ugzb" {
+		t.Fatalf("expected length-matched 'ugzb', got %q", got.text)
+	}
+}
+
 func TestDetectionPostprocAndNMS(t *testing.T) {
 	// Construct synthetic YOLOX output with 2 overlapping boxes and 1 separate box
 	numAnchors := (416/8)*(416/8) + (416/16)*(416/16) + (416/32)*(416/32)

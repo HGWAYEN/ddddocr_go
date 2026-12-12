@@ -55,7 +55,14 @@ func runOCR(args []string) {
 	fs := flag.NewFlagSet("ocr", flag.ExitOnError)
 	beta := fs.Bool("beta", false, "use beta OCR model (common.onnx)")
 	old := fs.Bool("old", false, "use classic OCR model (common_old.onnx)")
+	ensemble := fs.Bool("ensemble", false, "enable dual-model confidence ensemble (common.onnx + common_old.onnx)")
+	ensembleThr := fs.Float64("ensemble-threshold", 0.95, "min per-char confidence threshold to trigger secondary model")
 	pngFix := fs.Bool("png-fix", false, "composite transparent PNG pixels onto white")
+	autoTrim := fs.Bool("auto-trim", false, "trim uniform outer borders before OCR")
+	hPad := fs.Int("h-pad", 0, "add horizontal background padding (px) on left/right")
+	beamWidth := fs.Int("beam-width", 0, "CTC prefix beam search width (e.g. 5; <=1 uses greedy)")
+	expectedLen := fs.Int("expected-len", 0, "expected character length for constrained CTC beam search")
+	minCharConf := fs.Float64("min-char-conf", 0, "drop emitted characters below this peak probability (0-1)")
 	prob := fs.Bool("probability", false, "output JSON with confidence and probabilities")
 	colors := fs.String("colors", "", "comma-separated preset colors to retain (e.g. red,green)")
 	charsetRange := fs.String("range", "", "restrict output characters to string (e.g. 0123456789)")
@@ -80,6 +87,9 @@ func runOCR(args []string) {
 	} else if *old {
 		opts = append(opts, ddddocr.WithOld())
 	}
+	if *ensemble {
+		opts = append(opts, ddddocr.WithEnsembleThreshold(*ensembleThr))
+	}
 	if *modelDir != "" {
 		opts = append(opts, ddddocr.WithModelDir(*modelDir))
 	}
@@ -99,6 +109,21 @@ func runOCR(args []string) {
 	var cOpts []ddddocr.ClassifyOption
 	if *pngFix {
 		cOpts = append(cOpts, ddddocr.WithPNGFix(true))
+	}
+	if *autoTrim {
+		cOpts = append(cOpts, ddddocr.WithAutoTrimBorder(true))
+	}
+	if *hPad > 0 {
+		cOpts = append(cOpts, ddddocr.WithHorizontalPad(*hPad))
+	}
+	if *beamWidth > 1 {
+		cOpts = append(cOpts, ddddocr.WithBeamWidth(*beamWidth))
+	}
+	if *expectedLen > 0 {
+		cOpts = append(cOpts, ddddocr.WithExpectedLength(*expectedLen))
+	}
+	if *minCharConf > 0 {
+		cOpts = append(cOpts, ddddocr.WithMinCharConfidence(*minCharConf))
 	}
 	if *colors != "" {
 		parts := strings.Split(*colors, ",")

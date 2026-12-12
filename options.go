@@ -29,6 +29,8 @@ type Config struct {
 	Det               bool
 	Old               bool
 	Beta              bool
+	Ensemble          bool
+	EnsembleThreshold float64
 	UseGPU            bool
 	DeviceID          int
 	IntraOpThreads    int
@@ -90,6 +92,27 @@ func WithBeta() Option {
 	return func(c *Config) {
 		c.Beta = true
 		c.Old = false
+	}
+}
+
+// WithEnsemble enables dual-model confidence ensemble mode (common.onnx primary + common_old.onnx
+// secondary). When primary per-character confidence drops below threshold (default 0.95), the
+// secondary model is automatically consulted and the higher-confidence result is selected.
+func WithEnsemble() Option {
+	return func(c *Config) {
+		c.Ensemble = true
+		if c.EnsembleThreshold <= 0 {
+			c.EnsembleThreshold = 0.95
+		}
+	}
+}
+
+// WithEnsembleThreshold enables dual-model ensemble mode with a custom minimum per-character
+// confidence threshold in (0, 1]. Setting 1.0 always evaluates both models and picks the winner.
+func WithEnsembleThreshold(threshold float64) Option {
+	return func(c *Config) {
+		c.Ensemble = true
+		c.EnsembleThreshold = threshold
 	}
 }
 
@@ -165,12 +188,17 @@ func WithSessionFactory(factory SessionFactory) Option {
 // ClassifyOptions holds per-call options for OCR Classification methods.
 type ClassifyOptions struct {
 	PNGFix                  bool
+	AutoTrimBorder          bool
+	HorizontalPad           int
 	ColorFilterColors       []string
 	ColorFilterCustomRanges []HSVRange
 	ContrastFactor          float64
 	MedianBlurKernel        int
 	BinarizeMethod          preprocessing.BinarizeMethod
 	BinarizeThreshold       uint8
+	BeamWidth               int
+	ExpectedLength          int
+	MinCharConfidence       float64
 	HasCharsetPreset        bool
 	CharsetPreset           RangePreset
 	CharsetRangeString      string
@@ -215,6 +243,33 @@ func WithBinarize(method preprocessing.BinarizeMethod, threshold uint8) Classify
 		o.BinarizeMethod = method
 		o.BinarizeThreshold = threshold
 	}
+}
+
+// WithHorizontalPad adds padPx pixels of background-matched margin on left and right sides
+// before resizing, helping thin edge characters (such as 'i', 'l', '1') avoid clipping.
+func WithHorizontalPad(padPx int) ClassifyOption {
+	return func(o *ClassifyOptions) { o.HorizontalPad = padPx }
+}
+
+// WithAutoTrimBorder trims uniform outer background margins and thin solid borders before OCR.
+func WithAutoTrimBorder(enabled bool) ClassifyOption {
+	return func(o *ClassifyOptions) { o.AutoTrimBorder = enabled }
+}
+
+// WithBeamWidth enables CTC Prefix Beam Search with the given beam width (e.g. 5 or 8).
+// Values <= 1 use fast greedy decoding.
+func WithBeamWidth(width int) ClassifyOption {
+	return func(o *ClassifyOptions) { o.BeamWidth = width }
+}
+
+// WithExpectedLength prefers decoded CTC prefixes with exact length n (enables beam search automatically).
+func WithExpectedLength(n int) ClassifyOption {
+	return func(o *ClassifyOptions) { o.ExpectedLength = n }
+}
+
+// WithMinCharConfidence suppresses emitted characters whose peak frame softmax probability is below thr.
+func WithMinCharConfidence(thr float64) ClassifyOption {
+	return func(o *ClassifyOptions) { o.MinCharConfidence = thr }
 }
 
 // WithCharsetRangePreset restricts recognition for this call using a built-in preset (0-7).

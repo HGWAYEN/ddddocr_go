@@ -8,14 +8,16 @@ import (
 
 // InitializeRequest matches POST /initialize payload.
 type InitializeRequest struct {
-	OCR             *bool  `json:"ocr,omitempty"`
-	Det             bool   `json:"det"`
-	Old             bool   `json:"old"`
-	Beta            bool   `json:"beta"`
-	UseGPU          bool   `json:"use_gpu"`
-	DeviceID        int    `json:"device_id"`
-	ImportONNXPath  string `json:"import_onnx_path"`
-	CharsetsPath    string `json:"charsets_path"`
+	OCR               *bool   `json:"ocr,omitempty"`
+	Det               bool    `json:"det"`
+	Old               bool    `json:"old"`
+	Beta              bool    `json:"beta"`
+	Ensemble          bool    `json:"ensemble"`
+	EnsembleThreshold float64 `json:"ensemble_threshold,omitempty"`
+	UseGPU            bool    `json:"use_gpu"`
+	DeviceID          int     `json:"device_id"`
+	ImportONNXPath    string  `json:"import_onnx_path"`
+	CharsetsPath      string  `json:"charsets_path"`
 }
 
 // SwitchModelRequest matches POST /switch-model payload.
@@ -35,6 +37,11 @@ type ToggleFeatureRequest struct {
 type OCRRequest struct {
 	Image                   string          `json:"image"`
 	PNGFix                  bool            `json:"png_fix"`
+	AutoTrimBorder          bool            `json:"auto_trim_border"`
+	HorizontalPad           int             `json:"horizontal_pad,omitempty"`
+	BeamWidth               int             `json:"beam_width,omitempty"`
+	ExpectedLength          int             `json:"expected_length,omitempty"`
+	MinCharConfidence       float64         `json:"min_char_confidence,omitempty"`
 	Probability             bool            `json:"probability"`
 	ColorFilterColors       []string        `json:"color_filter_colors,omitempty"`
 	ColorFilterCustomRanges [][2][3]uint8   `json:"color_filter_custom_ranges,omitempty"`

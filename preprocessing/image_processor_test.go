@@ -103,4 +103,35 @@ func TestImageProcessor(t *testing.T) {
 	if bin.Bounds().Dx() != 2 || bin.Bounds().Dy() != 2 {
 		t.Fatalf("unexpected binarized bounds: %v", bin.Bounds())
 	}
+
+	// Single-channel LanczosGray resize
+	grayResized, err := ResizeLanczosGray(comp, 8, 8)
+	if err != nil {
+		t.Fatalf("ResizeLanczosGray failed: %v", err)
+	}
+	if grayResized.Bounds().Dx() != 8 || grayResized.Bounds().Dy() != 8 {
+		t.Fatalf("unexpected gray resized bounds: %v", grayResized.Bounds())
+	}
+
+	// Horizontal padding
+	padded := PadHorizontal(comp, 4)
+	if padded.Bounds().Dx() != 10 || padded.Bounds().Dy() != 2 {
+		t.Fatalf("unexpected padded bounds: %v", padded.Bounds())
+	}
+
+	// AutoTrimBorder on a bordered 40x20 image
+	bordered := image.NewRGBA(image.Rect(0, 0, 40, 20))
+	for y := 0; y < 20; y++ {
+		for x := 0; x < 40; x++ {
+			if x >= 4 && x < 36 && y >= 3 && y < 17 && (x+y)%2 == 0 {
+				bordered.SetRGBA(x, y, color.RGBA{R: 10, G: 10, B: 10, A: 255})
+			} else {
+				bordered.SetRGBA(x, y, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+			}
+		}
+	}
+	trimmed := AutoTrimBorder(bordered)
+	if trimmed.Bounds().Dx() >= 40 || trimmed.Bounds().Dy() >= 20 {
+		t.Fatalf("expected border to be trimmed, got %v", trimmed.Bounds())
+	}
 }

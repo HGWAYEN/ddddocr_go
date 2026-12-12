@@ -37,6 +37,12 @@ type InferenceSession interface {
 	Close() error
 }
 
+// zeroCopySession is an optional extension implemented by ortSession to decode output tensors
+// directly inside the ORT value lifetime without allocating and copying the full output buffer.
+type zeroCopySession interface {
+	RunWithCallback(inputShape []int64, inputData []float32, fn func(shape []int64, data []float32) error) error
+}
+
 // SessionConfig holds parameters needed to create an InferenceSession.
 type SessionConfig struct {
 	ModelPath         string
@@ -324,49 +330,54 @@ func newORTSession(cfg SessionConfig) (InferenceSession, error) {
 }
 
 func (s *ortSession) Run(inputShape []int64, inputData []float32) (*TensorOutput, error) {
+	var out *TensorOutput
+	err := s.RunWithCallback(inputShape, inputData, func(shape []int64, data []float32) error {
+		cp := make([]float32, len(data))
+		copy(cp, data)
+		out = &TensorOutput{
+			Shape: append([]int64(nil), shape...),
+			Data:  cp,
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *ortSession) RunWithCallback(inputShape []int64, inputData []float32, fn func(shape []int64, data []float32) error) error {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed || s.session == nil {
-		return nil, ErrNotInitialized
+		return ErrNotInitialized
 	}
 
 	inTensor, err := ort.NewTensor(ort.NewShape(inputShape...), inputData)
 	if err != nil {
-		return nil, fmt.Errorf("%w: failed to create input tensor: %v", ErrInference, err)
+		return fmt.Errorf("%w: failed to create input tensor: %v", ErrInference, err)
 	}
 	defer inTensor.Destroy()
 
 	// Passing nil tells ONNX Runtime to allocate output tensors dynamically for the output shape.
 	outputs := []ort.Value{nil}
 	if err := s.session.Run([]ort.Value{inTensor}, outputs); err != nil {
-		return nil, fmt.Errorf("%w: ONNX session run failed: %v", ErrInference, err)
+		return fmt.Errorf("%w: ONNX session run failed: %v", ErrInference, err)
 	}
 	if len(outputs) == 0 || outputs[0] == nil {
-		return nil, fmt.Errorf("%w: ONNX session returned empty output", ErrInference)
+		return fmt.Errorf("%w: ONNX session returned empty output", ErrInference)
 	}
 	defer outputs[0].Destroy()
 
 	switch t := outputs[0].(type) {
 	case *ort.Tensor[float32]:
-		src := t.GetData()
-		cp := make([]float32, len(src))
-		copy(cp, src)
-		return &TensorOutput{
-			Shape: append([]int64(nil), t.GetShape()...),
-			Data:  cp,
-		}, nil
+		return fn(t.GetShape(), t.GetData())
 	case *ort.Tensor[float64]:
 		src := t.GetData()
 		cp := make([]float32, len(src))
 		for i, v := range src {
 			cp[i] = float32(v)
 		}
-		return &TensorOutput{
-			Shape: append([]int64(nil), t.GetShape()...),
-			Data:  cp,
-		}, nil
+		return fn(t.GetShape(), cp)
 	default:
-		return nil, fmt.Errorf("%w: unsupported output tensor type %T", ErrInference, outputs[0])
+		return fmt.Errorf("%w: unsupported output tensor type %T", ErrInference, outputs[0])
 	}
 }
 
