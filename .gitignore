@@ -1,0 +1,21 @@
+# Binaries
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/ddddocr
+/bin/
+
+# Test binary & coverage
+*.test
+*.out
+coverage.html
+
+# Models (download from sml2h3/ddddocr into models/)
+models/*.onnx
+
+# IDE / OS
+.DS_Store
+.idea/
+.vscode/
