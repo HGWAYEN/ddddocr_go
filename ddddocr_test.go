@@ -337,6 +337,21 @@ func TestIntegrationRealModels(t *testing.T) {
 		if !strings.EqualFold(textBeta, "3n3d") {
 			t.Errorf("expected ~'3n3D' from common.onnx, got %q", textBeta)
 		}
+
+		// Default (no WithOld/WithBeta) should prefer common.onnx automatically
+		ocrDefault, err := New(WithModelDir(modelDir), WithSharedLibraryPath(libPath))
+		if err != nil {
+			t.Fatalf("init default OCR failed: %v", err)
+		}
+		defer ocrDefault.Close()
+		textDef, err := ocrDefault.ClassificationFile(sample1)
+		if err != nil {
+			t.Fatalf("default OCR failed: %v", err)
+		}
+		t.Logf("default (auto-beta) on yzm1.png -> %q", textDef)
+		if !strings.EqualFold(textDef, "3n3d") {
+			t.Errorf("expected ~'3n3D' from default OCR, got %q", textDef)
+		}
 	}
 
 	// 3. Detection model (common_det.onnx) on yzm2.jpeg

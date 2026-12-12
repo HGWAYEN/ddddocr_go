@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -80,18 +81,46 @@ func newOCREngine(cfg Config, factory SessionFactory) (*OCREngine, error) {
 		resize = customCfg.Image
 		channel = customCfg.Channel
 	} else {
+		useBeta := cfg.Beta
 		if len(cfg.OCRModelBytes) > 0 {
 			sessCfg.ModelBytes = cfg.OCRModelBytes
+			// When raw bytes are provided without explicit WithOld/WithBeta, default to old charset
+			// for backwards compatibility unless WithBeta() is set.
 		} else {
-			modelFile := "common_old.onnx"
-			if cfg.Beta && !cfg.Old {
-				modelFile = "common.onnx"
+			if cfg.Old {
+				modelPath, rErr := resolveModelPath("common_old.onnx", cfg.OCRModelPath, cfg.ModelDir)
+				if rErr != nil {
+					return nil, rErr
+				}
+				sessCfg.ModelPath = modelPath
+				useBeta = false
+			} else if cfg.Beta {
+				modelPath, rErr := resolveModelPath("common.onnx", cfg.OCRModelPath, cfg.ModelDir)
+				if rErr != nil {
+					return nil, rErr
+				}
+				sessCfg.ModelPath = modelPath
+				useBeta = true
+			} else {
+				// Default: prefer common.onnx (beta: faster & higher accuracy),
+				// falling back automatically to common_old.onnx if common.onnx is absent.
+				if cfg.OCRModelPath != "" {
+					modelPath, rErr := resolveModelPath("", cfg.OCRModelPath, cfg.ModelDir)
+					if rErr != nil {
+						return nil, rErr
+					}
+					sessCfg.ModelPath = modelPath
+					useBeta = !strings.Contains(strings.ToLower(filepath.Base(modelPath)), "old")
+				} else if modelPath, rErr := resolveModelPath("common.onnx", "", cfg.ModelDir); rErr == nil {
+					sessCfg.ModelPath = modelPath
+					useBeta = true
+				} else if oldPath, oldErr := resolveModelPath("common_old.onnx", "", cfg.ModelDir); oldErr == nil {
+					sessCfg.ModelPath = oldPath
+					useBeta = false
+				} else {
+					return nil, rErr
+				}
 			}
-			modelPath, rErr := resolveModelPath(modelFile, cfg.OCRModelPath, cfg.ModelDir)
-			if rErr != nil {
-				return nil, rErr
-			}
-			sessCfg.ModelPath = modelPath
 		}
 
 		session, err = factory(sessCfg)
@@ -99,7 +128,7 @@ func newOCREngine(cfg Config, factory SessionFactory) (*OCREngine, error) {
 			return nil, err
 		}
 
-		charMgr = charset.NewDefaultManager(cfg.Old, cfg.Beta)
+		charMgr = charset.NewDefaultManager(!useBeta, useBeta)
 	}
 
 	return &OCREngine{
@@ -179,6 +208,29 @@ func (e *OCREngine) infer(img image.Image, co *ClassifyOptions) (*TensorOutput, 
 		processed = cf.FilterImage(processed)
 	}
 
+	// Optional contrast enhancement
+	if co.ContrastFactor > 0 && co.ContrastFactor != 1.0 {
+		processed = preprocessing.EnhanceContrast(processed, co.ContrastFactor)
+	}
+
+	// Optional median blur denoising
+	if co.MedianBlurKernel > 0 {
+		blurred, bErr := preprocessing.MedianBlur(processed, co.MedianBlurKernel)
+		if bErr != nil {
+			return nil, nil, fmt.Errorf("%w: median blur failed: %v", ErrInvalidConfig, bErr)
+		}
+		processed = blurred
+	}
+
+	// Optional binarization
+	if co.BinarizeMethod != "" {
+		bin, bErr := preprocessing.Binarize(processed, co.BinarizeThreshold, co.BinarizeMethod)
+		if bErr != nil {
+			return nil, nil, fmt.Errorf("%w: binarize failed: %v", ErrInvalidConfig, bErr)
+		}
+		processed = bin
+	}
+
 	shape, tensorData, err := preprocessForOCR(processed, co.PNGFix, useCustom, word, resize, channel)
 	if err != nil {
 		return nil, nil, err
@@ -253,7 +305,14 @@ func preprocessForOCR(img image.Image, pngFix, useCustom, word bool, resize []in
 		for y := 0; y < targetH; y++ {
 			rowOff := y * gray.Stride
 			for x := 0; x < targetW; x++ {
-				data[idx] = float32(gray.Pix[rowOff+x]) / 255.0
+				v := float32(gray.Pix[rowOff+x]) / 255.0
+				if !useCustom {
+					// Built-in ddddocr models (common_old.onnx / common.onnx) expect [-1, 1] normalization.
+					data[idx] = (v - 0.5) / 0.5
+				} else {
+					// Custom dddd_trainer 1-channel models expect mean=0.456, std=0.224.
+					data[idx] = (v - 0.456) / 0.224
+				}
 				idx++
 			}
 		}
@@ -268,9 +327,10 @@ func preprocessForOCR(img image.Image, pngFix, useCustom, word bool, resize []in
 			for x := 0; x < targetW; x++ {
 				p := rowOff + x*4
 				dst := y*targetW + x
-				data[dst] = float32(resized.Pix[p]) / 255.0
-				data[plane+dst] = float32(resized.Pix[p+1]) / 255.0
-				data[2*plane+dst] = float32(resized.Pix[p+2]) / 255.0
+				// Custom dddd_trainer 3-channel models expect ImageNet normalization.
+				data[dst] = (float32(resized.Pix[p])/255.0 - 0.485) / 0.229
+				data[plane+dst] = (float32(resized.Pix[p+1])/255.0 - 0.456) / 0.224
+				data[2*plane+dst] = (float32(resized.Pix[p+2])/255.0 - 0.406) / 0.225
 			}
 		}
 		return []int64{1, 3, int64(targetH), int64(targetW)}, data, nil

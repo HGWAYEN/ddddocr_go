@@ -11,6 +11,7 @@ import (
 
 	ddddocr "github.com/HGWAYEN/ddddocr_go"
 	"github.com/HGWAYEN/ddddocr_go/api"
+	"github.com/HGWAYEN/ddddocr_go/preprocessing"
 )
 
 func main() {
@@ -58,6 +59,11 @@ func runOCR(args []string) {
 	prob := fs.Bool("probability", false, "output JSON with confidence and probabilities")
 	colors := fs.String("colors", "", "comma-separated preset colors to retain (e.g. red,green)")
 	charsetRange := fs.String("range", "", "restrict output characters to string (e.g. 0123456789)")
+	rangePreset := fs.Int("range-preset", -1, "built-in charset range preset 0-7 (6=alphanumeric, 3=letters, 0=digits)")
+	contrast := fs.Float64("contrast", 1.0, "contrast enhancement factor (e.g. 1.5)")
+	medianBlur := fs.Int("median-blur", 0, "median blur kernel size (odd >= 3, e.g. 3)")
+	binarize := fs.String("binarize", "", "binarization method: simple, otsu, or adaptive")
+	binThreshold := fs.Int("bin-threshold", 128, "threshold for simple binarization (0-255)")
 	modelDir := fs.String("model-dir", "", "directory containing ONNX models")
 	ortLib := fs.String("ort-lib", "", "path to ONNX Runtime shared library")
 	gpu := fs.Bool("gpu", false, "enable GPU acceleration")
@@ -103,6 +109,17 @@ func runOCR(args []string) {
 	}
 	if *charsetRange != "" {
 		cOpts = append(cOpts, ddddocr.WithCharsetRange(*charsetRange))
+	} else if *rangePreset >= 0 {
+		cOpts = append(cOpts, ddddocr.WithCharsetRangePreset(ddddocr.RangePreset(*rangePreset)))
+	}
+	if *contrast != 1.0 && *contrast > 0 {
+		cOpts = append(cOpts, ddddocr.WithContrast(*contrast))
+	}
+	if *medianBlur > 0 {
+		cOpts = append(cOpts, ddddocr.WithMedianBlur(*medianBlur))
+	}
+	if *binarize != "" {
+		cOpts = append(cOpts, ddddocr.WithBinarize(preprocessing.BinarizeMethod(*binarize), uint8(*binThreshold)))
 	}
 
 	imgBytes, err := os.ReadFile(fs.Arg(0))

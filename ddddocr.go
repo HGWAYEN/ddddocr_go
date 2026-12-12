@@ -23,7 +23,8 @@ type DdddOcr struct {
 }
 
 // New initializes a DdddOcr instance with the given functional options.
-// By default (with no options), OCR is enabled with the classic model (common_old.onnx) and Slide is enabled.
+// By default (with no options), OCR is enabled (preferring common.onnx for higher accuracy & speed,
+// falling back to common_old.onnx if absent) and Slide is enabled.
 // Remember to call Close() when the instance is no longer needed.
 func New(opts ...Option) (*DdddOcr, error) {
 	cfg := defaultConfig()

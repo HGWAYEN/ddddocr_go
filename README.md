@@ -40,8 +40,8 @@ OCR 与目标检测需要对应平台的 ONNX Runtime 共享库：
 
 | 模型文件 | 用途 | 对应选项 |
 |---|---|---|
-| `common_old.onnx` | 经典 OCR 模型（默认） | 默认 / `ddddocr.WithOld()` |
-| `common.onnx` | Beta OCR 模型 | `ddddocr.WithBeta()` |
+| `common.onnx` | Beta OCR 模型（**默认优先**，精度更高、速度更快） | 默认 / `ddddocr.WithBeta()` |
+| `common_old.onnx` | 经典轻量 OCR 模型（当 `common.onnx` 不存在时自动回退） | `ddddocr.WithOld()` |
 | `common_det.onnx` | YOLOX 目标检测模型 | `ddddocr.WithDetOnly()` / `ddddocr.WithDet(true)` |
 
 模型加载方式：

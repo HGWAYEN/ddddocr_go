@@ -167,6 +167,10 @@ type ClassifyOptions struct {
 	PNGFix                  bool
 	ColorFilterColors       []string
 	ColorFilterCustomRanges []HSVRange
+	ContrastFactor          float64
+	MedianBlurKernel        int
+	BinarizeMethod          preprocessing.BinarizeMethod
+	BinarizeThreshold       uint8
 	HasCharsetPreset        bool
 	CharsetPreset           RangePreset
 	CharsetRangeString      string
@@ -192,6 +196,24 @@ func WithColorFilter(colors ...string) ClassifyOption {
 func WithCustomColorRanges(ranges ...HSVRange) ClassifyOption {
 	return func(o *ClassifyOptions) {
 		o.ColorFilterCustomRanges = append(o.ColorFilterCustomRanges, ranges...)
+	}
+}
+
+// WithContrast enhances image contrast before OCR (factor > 1 increases contrast, e.g. 1.5).
+func WithContrast(factor float64) ClassifyOption {
+	return func(o *ClassifyOptions) { o.ContrastFactor = factor }
+}
+
+// WithMedianBlur applies a square median filter (odd kernelSize >= 3) to suppress noise lines/dots.
+func WithMedianBlur(kernelSize int) ClassifyOption {
+	return func(o *ClassifyOptions) { o.MedianBlurKernel = kernelSize }
+}
+
+// WithBinarize applies thresholding ("simple", "otsu", or "adaptive") before OCR.
+func WithBinarize(method preprocessing.BinarizeMethod, threshold uint8) ClassifyOption {
+	return func(o *ClassifyOptions) {
+		o.BinarizeMethod = method
+		o.BinarizeThreshold = threshold
 	}
 }
 
